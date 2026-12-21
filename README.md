@@ -1,116 +1,168 @@
-*This project has been created as part of the 42 curriculum by aurrakot.*
+# RAG Against the Machine
 
-# RAG against the machine
+A local Retrieval-Augmented Generation (RAG) pipeline for exploring and answering questions about the **vLLM codebase**.
 
-A local Retrieval-Augmented Generation (RAG) system that indexes the supplied
-vLLM repository, retrieves relevant Python/documentation chunks with BM25, and
-uses `Qwen/Qwen3-0.6B` to answer questions from retrieved context.
+The project combines repository ingestion, source-aware chunking, BM25 lexical retrieval, bounded context construction, and answer generation with **Qwen3-0.6B**. It also includes dataset-based retrieval evaluation using source-file and character-offset overlap.
 
-## System architecture
+> **Project context:** Developed as part of the 42 curriculum. This repository contains the RAG implementation, evaluation datasets and tooling, and a local copy of the vLLM 0.10.1 source used as the retrieval corpus.
 
-The pipeline is:
+## At a glance
 
-1. **Ingestion** — `RepositoryLoader` recursively reads useful `.py` and `.md`
-   files from the vLLM repository.
-2. **Chunking** — files are split into bounded chunks while preserving source
-   character offsets.
-3. **Indexing** — chunks are tokenized and stored in a BM25 index.
-4. **Retrieval** — a query is ranked against the BM25 index and the top-k
-   chunks are returned.
-5. **Context building** — retrieved chunks and their source metadata are
-   assembled within a bounded context size.
-6. **Generation** — `Qwen/Qwen3-0.6B` receives the question and retrieved
-   context and generates a source-grounded answer.
-7. **Evaluation** — Recall@k is calculated by comparing retrieved source
-   intervals against ground-truth intervals. A source counts as found when
-   there is at least 5% overlap.
+| Component | Implementation |
+|---|---|
+| Language | Python |
+| Retrieval | BM25 with `rank-bm25` |
+| Generation | Qwen3-0.6B via Hugging Face Transformers |
+| Data models | Pydantic |
+| CLI | Python Fire |
+| Dataset evaluation | Recall@k with source-interval overlap |
+| Environment and dependencies | `uv` |
 
-Main modules:
+## Architecture
 
-- `src/ingestion.py`: repository loading
-- `src/chunking.py`: Python and text chunking
-- `src/indexing.py`: BM25 index and persistence
-- `src/retrieval.py`: top-k retrieval
-- `src/generation.py`: context, prompt and Qwen inference
-- `src/evaluation.py`: Recall@k evaluation
-- `src/cli.py`: Python Fire CLI
-- `src/models.py`: Pydantic data models
+```mermaid
+flowchart TD
+    A["vLLM source repository"] --> B["File ingestion"]
+    B --> C["Python / Markdown chunking"]
+    C --> D["BM25 indexing"]
+    D --> E["Persisted index"]
+    Q["User question"] --> F["Top-k retrieval"]
+    E --> F
+    F --> G["Bounded context builder"]
+    G --> H["Prompt builder"]
+    H --> I["Qwen3-0.6B"]
+    I --> J["Generated answer"]
+    F --> K["Retrieved source metadata"]
+    K --> L["Recall@k evaluation"]
+```
 
-## Chunking strategy
+The implementation is split into focused modules:
 
-Two chunking strategies are implemented.
+| Module | Responsibility |
+|---|---|
+| `src/ingestion.py` | Reads Python and Markdown files from a repository |
+| `src/chunking.py` | Splits source files into bounded chunks |
+| `src/indexing.py` | Tokenizes chunks, builds BM25, and persists the index |
+| `src/retrieval.py` | Validates queries and retrieves top-k chunks |
+| `src/generation.py` | Builds context and prompts, then runs Qwen inference |
+| `src/evaluation.py` | Computes Recall@k from expected and retrieved source intervals |
+| `src/datasets.py` | Loads and writes Pydantic dataset models |
+| `src/models.py` | Defines chunks, sources, questions, and result schemas |
+| `src/cli.py` | Exposes indexing, search, answer, and evaluation workflows |
 
-### Python code
+## Retrieval pipeline
 
-`PythonChunker` tries to split at a newline before the maximum chunk size.
-This avoids cutting a line of Python code when possible.
+### 1. Repository ingestion
 
-### Markdown/text
+`RepositoryLoader` recursively scans the configured repository and reads files with `.py` and `.md` extensions. File content is read as UTF-8, with decoding errors ignored.
 
-`TextChunker` first tries to split at a newline, then at a space, and finally
-falls back to the maximum boundary when no suitable separator exists.
+The default corpus path is:
 
-The default maximum chunk size is **2000 characters** and can be changed with
-`--max_chunk_size`.
+```text
+data/raw/vllm-0.10.1
+```
 
-Smaller chunks give more precise matches but may lose surrounding context and
-increase the total number of indexed chunks. Larger chunks preserve more
-context but can add irrelevant terms, reduce retrieval precision, and consume
-more of the LLM context window.
+### 2. Source-aware chunking
 
-## Retrieval method
+Two chunkers apply different boundary rules:
 
-The mandatory lexical retriever uses **BM25** through `rank-bm25`.
+- **PythonChunker** prefers a newline boundary to avoid splitting a line of code.
+- **TextChunker** prefers a newline, then a space, and otherwise uses the maximum boundary.
 
-During indexing, every chunk is lowercased and tokenized. At query time, the
-query is tokenized with the same strategy and BM25 assigns a relevance score
-to every chunk. Results are sorted by decreasing score and the top-k chunks
-are returned.
+The default maximum chunk size is **2,000 characters**. Each chunk stores its source path and its start/end character offsets, allowing retrieved passages to be traced back to the original file.
 
-BM25 was chosen because it is simple, CPU-friendly, fast to index and query,
-and provides a strong lexical baseline for technical documentation and source
-code.
+### 3. BM25 indexing and retrieval
 
-## Design decisions and trade-offs
+The project uses the lexical BM25 algorithm through `rank-bm25`.
 
-- **BM25 instead of embeddings:** lower setup cost and fast CPU execution, at
-  the cost of weaker semantic matching for queries whose wording differs from
-  the source.
-- **Separate Python/text chunkers:** both keep exact source offsets while
-  allowing file-type-specific splitting.
-- **Persisted index:** avoids rebuilding the index for every query.
-- **Grounded prompting:** the generation prompt instructs Qwen to use only
-  retrieved context and to state when the sources are insufficient.
-- **Character offsets:** each retrieved result preserves `file_path`,
-  `first_character_index` and `last_character_index` for evaluation.
+Before indexing, text is normalized by:
+- splitting common camel-case boundaries;
+- replacing underscores with spaces;
+- lowercasing and extracting alphanumeric tokens.
 
-## Usage
+The indexed text includes both the file path and chunk content. The resulting index is persisted under `data/index`, so search commands can reuse it without re-ingesting the repository.
 
-Install dependencies:
+At query time, the same tokenizer is applied to the question and BM25 ranks the indexed chunks. The requested top-k chunks are returned in descending score order.
+
+### 4. Context construction and generation
+
+For answer generation, retrieved chunks are assembled with source paths and character ranges. The context builder enforces a maximum character budget (8,000 characters by default).
+
+The prompt instructs the model to:
+- answer using only the supplied context;
+- avoid relying on external knowledge;
+- acknowledge when the retrieved sources are insufficient;
+- refer to source file names when useful.
+
+The default language model is `Qwen/Qwen3-0.6B`, loaded with Hugging Face Transformers. Generation uses deterministic decoding (`do_sample=False`) with a maximum of 80 new tokens.
+
+## Evaluation
+
+The project includes datasets for code and documentation questions, with expected answers and source intervals.
+
+`RecallEvaluator` compares the expected source intervals with the retrieved intervals. A source is counted as found when:
+- the file paths match; and
+- the overlap covers at least **5% of the expected source interval**.
+
+Recall@k is then calculated over the evaluated questions for the selected values of k.
+
+The repository documents the original evaluation targets:
+
+| Dataset | Required Recall@5 |
+|---|---:|
+| Documentation | 80% |
+| Code | 50% |
+
+**Measured results are not published in this README.** The previous README contained placeholder values rather than measured results. No performance numbers are claimed here.
+
+## Getting started
+
+### Requirements
+
+- Python **3.10 or newer**
+- `uv`
+- The dependencies declared in `pyproject.toml`
+- Sufficient memory and compute resources to load the Qwen model for generation
+
+### Install dependencies
+
+```bash
+uv sync
+```
+
+Or use the Makefile shortcut:
 
 ```bash
 make install
 ```
 
-Index the supplied vLLM repository:
+### Build the retrieval index
+
+Run this from the repository root:
 
 ```bash
 uv run python -m src index --max_chunk_size 2000
 ```
 
-Search a single question:
+The command reads the default vLLM corpus at `data/raw/vllm-0.10.1` and saves the index under `data/index`.
+
+### Search the indexed repository
 
 ```bash
-uv run python -m src search "How to configure OpenAI server?" --k 10
+uv run python -m src search "How to configure the OpenAI server?" --k 10
 ```
 
-Answer a single question:
+The retrieved chunks and structured source metadata are written under `data/output/`.
+
+### Generate an answer
 
 ```bash
-uv run python -m src answer "How to configure OpenAI server?" --k 10
+uv run python -m src answer "How to configure the OpenAI server?" --k 10
 ```
 
-Search a dataset:
+This retrieves relevant chunks, builds a bounded context, creates a prompt, loads Qwen3-0.6B, and saves the generated answer and intermediate artifacts under `data/output/`.
+
+### Search a question dataset
 
 ```bash
 uv run python -m src search_dataset \
@@ -119,7 +171,16 @@ uv run python -m src search_dataset \
   --save_directory data/output/search_results
 ```
 
-Evaluate retrieved results:
+### Generate answers from saved search results
+
+```bash
+uv run python -m src answer_dataset \
+  --student_search_results_path data/output/search_results/dataset_docs_public.json \
+  --save_directory data/output/search_results_and_answers \
+  --limit 3
+```
+
+### Evaluate retrieval results
 
 ```bash
 uv run python -m src evaluate \
@@ -128,28 +189,66 @@ uv run python -m src evaluate \
   --k 5
 ```
 
-Run lint:
+### Run code-quality checks
 
 ```bash
 make lint
 ```
 
-## Performance analysis
+## Design decisions and trade-offs
 
-The mandatory targets are:
+| Decision | Rationale | Trade-off |
+|---|---|---|
+| BM25 instead of vector embeddings | Lightweight lexical baseline with straightforward CPU-based indexing and retrieval | Less effective when a query uses different wording from the source |
+| Separate Python and text chunkers | Uses boundaries appropriate to source code and prose | Does not perform syntax-tree-aware code chunking |
+| Character offsets in every chunk | Makes retrieval traceable and supports interval-based evaluation | Offsets depend on the exact source corpus version |
+| Persisted BM25 index | Avoids rebuilding the index for each search | The index must be rebuilt if the source corpus or chunking configuration changes |
+| Bounded retrieved context | Controls the amount of text sent to the language model | Relevant information may be truncated when the context budget is reached |
+| Context-grounded prompt | Encourages answers to stay within retrieved material | Prompt instructions alone cannot guarantee factual correctness |
 
-| Metric | Required |
-| --- | ---: |
-| Docs Recall@5 | >= 80% |
-| Code Recall@5 | >= 50% |
-| Indexing time | <= 300 s |
-| Retrieval throughput | correction-script limit |
+## Repository layout
 
+```text
+.
+├── src/
+│   ├── ingestion.py
+│   ├── chunking.py
+│   ├── indexing.py
+│   ├── retrieval.py
+│   ├── generation.py
+│   ├── evaluation.py
+│   ├── datasets.py
+│   ├── models.py
+│   ├── cli.py
+│   └── __main__.py
+├── tests/
+├── data/
+│   ├── datasets/
+│   │   ├── AnsweredQuestions/
+│   │   └── UnansweredQuestions/
+│   └── raw/
+│       └── vllm-0.10.1/
+├── exam_files/
+├── moulinette/
+├── pyproject.toml
+├── uv.lock
+├── Makefile
+└── README.md
+```
 
-| Metric | Measured |
-| --- | ---: |
-| Docs Recall@5 | TODO |
-| Code Recall@5 | TODO |
-| Indexing time | TODO |
-| Retrieval throughput | TODO |
+The repository also contains course/evaluation material and packaged copies of some resources. These are retained in the current repository; their necessity and redistribution terms should be reviewed separately before any repository cleanup.
 
+## Current limitations
+
+- Retrieval is lexical BM25; there is no embedding-based or hybrid retrieval path in the current implementation.
+- Chunking uses character boundaries and does not parse Python syntax trees.
+- The context budget is measured in characters rather than model tokens.
+- The generation prompt asks the model to ground its answer in retrieved context, but this is not a formal guarantee against hallucinations.
+- The repository does not currently publish measured Recall@k, indexing-time, or throughput results.
+- The existing retrieval test file references module paths that do not match the current `src/` layout. Test-suite health should be verified and the stale test updated separately.
+- A clean installation, full indexing run, model inference run, and end-to-end evaluation have not been independently validated as part of this documentation change.
+
+## Author
+
+**Aurore Rakotoarivony**  
+42 curriculum project
